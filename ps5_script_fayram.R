@@ -160,3 +160,82 @@ ggplot(data = elec, aes(x = Temp, y = Peak)) +
   ) +
   theme_minimal()
 #The plot seems to follow a quadratic pattern. This is because on particularly hotter and colder days, more people will be using heating and AC systems.
+# Tune Boosting
+features <- c("Day", "Holiday", "Temp", "Lag1", "Lag7")
+
+fit_xgb <- function(d, depth, eta, rounds) {
+  xgboost(x = d[features], y = d$Peak, nrounds = rounds, max_depth = depth,
+          learning_rate = eta, nthreads = 1, seed = 422)
+}
+
+tr <- filter(elec, year(Date) == 2012)
+va <- filter(elec, year(Date) == 2013)
+
+xgb_grid <- expand_grid(depth = c(2, 4, 6), eta = c(0.05, 0.3), rounds = c(100, 500))
+xgb_grid$val_rmse <- NA
+for (i in 1:nrow(xgb_grid)) {
+  m <- fit_xgb(tr, xgb_grid$depth[i], xgb_grid$eta[i], xgb_grid$rounds[i])
+  xgb_grid$val_rmse[i] <- sqrt(mean((va$Peak - predict(m, va[features]))^2))
+}
+xgb_grid <- arrange(xgb_grid, val_rmse)
+xgb_grid
+best <- xgb_grid[1, ]
+# This tried 12 different combinations of tree depth, learning rate, and number of trees. The combination it ended up choosing was a tree depth of 2, a learning rate of 0.3, with 100 trees, minimizing the RMSE to 0.315. It seems that shallower trees tend to do better than deeper ones on average.
+#Horse Race
+test_dates <- elec$Date[year(elec$Date) == 2014]
+refit_dates <- test_dates[seq(1, length(test_dates), by = 28)]
+
+elec_fc <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_lin  <- lm(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train)
+  m_quad <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + Lag1 + Lag7, data = train)
+  m_rf   <- ranger(Peak ~ Day + Holiday + Temp + Lag1 + Lag7, data = train, seed = 422)
+  m_xgb  <- fit_xgb(train, best$depth, best$eta, best$rounds)
+  elec_fc <- bind_rows(elec_fc, tibble(
+    Date = test$Date, Actual = test$Peak,
+    srw = test$Lag7,
+    linear = predict(m_lin, test),
+    quadratic = predict(m_quad, test),
+    forest = predict(m_rf, test)$predictions,
+    boosting = predict(m_xgb, test[features])))
+}
+
+elec_accuracy <- function(fc) {
+  fc |>
+    pivot_longer(-c(Date, Actual), names_to = "Model", values_to = "Forecast") |>
+    group_by(Model) |>
+    summarise(RMSE = sqrt(mean((Actual - Forecast)^2)),
+              MAE = mean(abs(Actual - Forecast))) |>
+    arrange(RMSE)
+}
+elec_accuracy(elec_fc)
+# The boosting model performs the best here with an RMSE of 0.318, followed by the quadratic, forest, linear, and finally seasonal randm walk models. It is consistent with what we found in class in that the linear and seasonal random walk models performed the worst, but here, boosting outperformed the quadratic model. This could be due to the fact that respecting the half-hourly measures of electricity demand gives us many more data points to work with which can allow boosting to perform better.
+max(elec$Peak[year(elec$Date) <= 2013])
+elec_fc |> filter(Actual > max(elec$Peak[year(elec$Date) <= 2013]))
+#The boosting model shoots consistently below the quadratic model and the actual value in forecasting the days with higher peaks than 2013 and 2014.  This makes sense because trees cannot extrapolate beyond what they've been trained on. It therefore can't estimate anything that was larger than the peaks of 2012-2013.
+# This would matter to a grid operator because underestimating the peak capacity could mean a blackout for a lot of people.
+
+features2 <- c(features, "TempLag1")       # add yesterday's temperature
+
+elec_fc2 <- NULL
+for (k in seq_along(refit_dates)) {
+  start <- refit_dates[k]
+  end <- if (k < length(refit_dates)) refit_dates[k + 1] - 1 else max(elec$Date)
+  train <- filter(elec, Date < start)
+  test <- filter(elec, Date >= start, Date <= end)
+  m_quad2 <- lm(Peak ~ Day + Holiday + Temp + I(Temp^2) + TempLag1 + I(TempLag1^2) +
+                  Lag1 + Lag7, data = train)
+  m_xgb2 <- xgboost(x = train[features2], y = train$Peak, nrounds = best$rounds,
+                    max_depth = best$depth, learning_rate = best$eta,
+                    nthreads = 1, seed = 422)
+  elec_fc2 <- bind_rows(elec_fc2, tibble(
+    Date = test$Date, Actual = test$Peak,
+    quadratic_templag = predict(m_quad2, test),
+    boosting_templag = predict(m_xgb2, test[features2])))
+}
+elec_accuracy(elec_fc2)
+# With the additional features, the quadratic model performs better than the boosting method. The new features improve both models, but are significantly more impactful for the quadratic model. It appears that with models like the quadratic, it is more important to build an intricate model to capture the nonlinearities, but for the boosting mmethod, we're looking for the best features to get as accurate as possible as simply as we can.
