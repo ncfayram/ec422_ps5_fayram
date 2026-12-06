@@ -239,3 +239,99 @@ for (k in seq_along(refit_dates)) {
 }
 elec_accuracy(elec_fc2)
 # With the additional features, the quadratic model performs better than the boosting method. The new features improve both models, but are significantly more impactful for the quadratic model. It appears that with models like the quadratic, it is more important to build an intricate model to capture the nonlinearities, but for the boosting mmethod, we're looking for the best features to get as accurate as possible as simply as we can.
+
+#Part 4
+ids <- c("USREC", "GS10", "TB3MS", "UNRATE")
+rec_raw <- map(ids, \(id) fredr(series_id = id) |>
+                 select(date, value) |>
+                 rename(!!id := value)) |>
+  reduce(inner_join, by = "date")
+write_csv(rec_raw, "data/recession_data.csv")
+
+rec_raw <- read_csv("data/recession_data.csv", show_col_types = FALSE)
+#4.2
+rec_race <- function(h) {
+  d <- rec_raw |>
+    mutate(term = GS10 - TB3MS,                    # term spread
+           dunemp = UNRATE - lag(UNRATE, 3),       # 3-month change in unemployment
+           rec_h = lead(USREC, h)) |>              # recession h months later
+    filter(date >= as.Date("1954-01-01"),
+           date <= as.Date("2024-12-01") - months(h))
+  first <- which(d$date == as.Date("1979-12-01"))
+  out <- NULL
+  for (o in first:nrow(d)) {
+    train <- d[1:(o - h), ]                        # outcomes known by month o
+    m_term <- glm(rec_h ~ term, family = binomial, data = train)
+    m_unemp <- glm(rec_h ~ dunemp, family = binomial, data = train)
+    m_both <- glm(rec_h ~ term + dunemp, family = binomial, data = train)
+    m_rf <- ranger(factor(rec_h) ~ term + dunemp, data = train,
+                   probability = TRUE, num.trees = 500)
+    out <- bind_rows(out, tibble(
+      origin = d$date[o],
+      target = d$date[o] + months(h),
+      y = d$rec_h[o],
+      bench = mean(train$rec_h),
+      logit_term = predict(m_term, d[o, ], type = "response"),
+      logit_unemp = predict(m_unemp, d[o, ], type = "response"),
+      logit_both = predict(m_both, d[o, ], type = "response"),
+      forest = predict(m_rf, d[o, ])$predictions[, "1"]))
+  }
+  out
+}
+set.seed(422)
+rec_fc_3 <- rec_race(3)
+set.seed(422)
+rec_fc_12 <- rec_race(12)
+saveRDS(rec_fc_3, "results/rec_fc_3.rds")
+saveRDS(rec_fc_12, "results/rec_fc_12.rds")
+
+#4.3
+library(yardstick)
+score <- function(fc) {
+  fc |>
+    pivot_longer(bench:forest,
+                 names_to = "Model",
+                 values_to = "p") |>
+    group_by(Model) |>
+    summarise(
+      Brier = mean((as.numeric(as.character(y)) - p)^2),
+      AUC = yardstick::roc_auc_vec(
+        truth = factor(y, levels = c(0, 1)),
+        estimate = p,
+        event_level = "second"
+      ),
+      .groups = "drop"
+    )}
+
+score(rec_fc_3)
+score(rec_fc_12)
+# The logit_unemp model performs best for the 3 month horizon whereas the logit_term model performs best for the 12 month horizon.
+# Neither beats the benchmark model at both horizons.
+# It makes sense that the best model would change with the horizon because shorter horizons are more likely to be affected by shocks and particular characteristics of the current economy whereas long term trends and seasonality could be more important for forecasting longer horizons.
+# The random forest doesn't compare greatly to the logit models here because when there are only 113 observations that indicate a recession. Depending on the minimum number of observations per leaf, the tree may not be able to differentiate very effectively.
+
+#4.4
+rec_fc_3 |>
+  ggplot(aes(target)) +
+  geom_area(aes(y = y), fill = "grey85") +
+  geom_line(aes(y = logit_unemp), color = "#D55E00") +
+  labs(title = "Probability of Recession in Three Months, Logit with Unemployment Change",
+       x = "Month being forecast", y = "Probability") +
+  theme_minimal()
+# The graph shows that the probability tends to rise once a recession is already underway. This could present some issue for policymakers looking to use this for forecasting as they would have to forecast far enough out that they anticipate the recession before it hits. It does however, seem to drop off when the recession ends, so it could potentially be useful in combination with other forecasting models to predict the timing and duration of future recessions.
+
+roc_3 <- roc(rec_fc_3$y, rec_fc_3$logit_unemp, quiet = TRUE)
+plot(roc_3, legacy.axes = TRUE)
+
+rec_fc_3 |>
+  mutate(bin = cut(logit_unemp, c(0, 0.1, 0.2, 0.4, 1))) |>
+  group_by(bin) |>
+  summarise(months = n(),
+            avg_forecast = mean(logit_unemp),
+            share_recession = mean(y))
+#The forecasts do not appear to be particularly well calibrated. They are too high in the intervals (0, 0.1], (0.1, 0.2], and (0.4, 1]. It is only too low from (0.2, 0.4].
+rec_fc_3 |>
+  summarise(TPR = mean(logit_unemp[y == 1] > 0.25),
+            FPR = mean(logit_unemp[y == 0] > 0.25))
+# The TPR of 0.491 means that the model correctly identifies a recession about 49.1% of the time, while the FPR of 0.0582 means that it incorrectly identifies a recession about 5.82% of the time.
+# If missing a recession is much more costly than a false alarm, you would want to lower the threshold. This would increase the TPR, but also increase the FPR along with it. You would get more false alarms, but less likelihood of missing a recession.
